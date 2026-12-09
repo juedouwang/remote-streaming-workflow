@@ -1,0 +1,17 @@
+# WireGuard Client (主控端 / 家里笔记本) 脱敏模板
+# 部署路径建议: C:\Tools\WireGuard\wg_v6.conf (无 BOM UTF-8)
+# 注册开机服务: & "C:\Program Files\WireGuard\wireguard.exe" /installtunnelservice "C:\Tools\WireGuard\wg_v6.conf"
+
+[Interface]
+PrivateKey = <CLIENT_PRIVATE_KEY_FROM_WG_GENKEY>
+Address = 10.126.127.2/24
+ListenPort = 51820
+MTU = 1380
+
+[Peer]
+PublicKey = <HOST_PUBLIC_KEY>
+PresharedKey = <SHARED_PSK_FROM_WG_GENPSK>
+AllowedIPs = 10.126.127.1/32
+# 填入主机的公网 IPv6 地址（或 DDNS 域名）
+Endpoint = [<HOST_PUBLIC_IPV6>]:51820
+PersistentKeepalive = 20

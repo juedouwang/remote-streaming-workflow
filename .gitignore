@@ -1,0 +1,13 @@
+# Never commit real configs, keys, or personal logs
+*.conf
+*.toml
+*keys*.json
+*creds*.json
+*.log
+*.bak
+*.msi
+*.exe
+*.zip
+__pycache__/
+.DS_Store
+Thumbs.db

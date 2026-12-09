@@ -1,0 +1,20 @@
+# EasyTier Host (被控端 / IPv4 全网漫游备用专线) 脱敏模板
+# 部署路径建议: C:\Tools\EasyTier\config.toml (无 BOM UTF-8)
+# 注意：Windows 下 listeners 仅写 0.0.0.0:11010，EasyTier 会自动双栈绑定 IPv4+IPv6；
+# 重复写 [::]:11010 会触发 os error 10022 导致服务启动失败！
+
+hostname = "host-pc"
+ipv4 = "10.126.126.1/24"
+listeners = [
+    "udp://0.0.0.0:11010",
+    "tcp://0.0.0.0:11010",
+]
+
+[network_identity]
+network_name = "<YOUR_UNIQUE_NETWORK_NAME>"
+network_secret = "<YOUR_STRONG_RANDOM_SECRET>"
+
+[flags]
+dev_name = "easytier0"
+multi_thread = true
+latency_first = true

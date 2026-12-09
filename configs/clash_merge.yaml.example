@@ -1,0 +1,11 @@
+# Clash Verge Rev 全局扩展覆写配置 (Merge.yaml) 示例
+# 关键原理：让 Mihomo TUN 仅接管 Fake-IP 网段，不抢占物理宽带默认路由 (0.0.0.0/0 & ::/0)，
+# 从而使 WireGuard / EasyTier 直连公网 IP 的 UDP 视频流在内核层面完全绕开代理（0 字节 VPN 流量）。
+
+profile:
+  store-selected: true
+
+tun:
+  route-address:
+    - 198.18.0.0/16
+    - fdfe:dcba:9876::/64

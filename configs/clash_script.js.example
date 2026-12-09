@@ -1,0 +1,17 @@
+// Clash Verge Rev 全局扩展脚本 (Script.js) 示例
+// 作用：为串流与组网进程、虚拟内网段加上强制 DIRECT 规则，防止域名 STUN 探测或误切模式消耗 VPN 流量。
+
+function main(config, profileName) {
+  const directRules = [
+    "IP-CIDR,10.126.126.0/24,DIRECT,no-resolve",
+    "IP-CIDR,10.126.127.0/24,DIRECT,no-resolve",
+    "PROCESS-NAME,wireguard.exe,DIRECT",
+    "PROCESS-NAME,easytier-core.exe,DIRECT",
+    "PROCESS-NAME,easytier-gui.exe,DIRECT",
+    "PROCESS-NAME,sunshine.exe,DIRECT",
+    "PROCESS-NAME,apollo.exe,DIRECT",
+    "PROCESS-NAME,Moonlight.exe,DIRECT"
+  ];
+  config.rules = [...directRules, ...(config.rules || []).filter(r => !directRules.includes(r))];
+  return config;
+}

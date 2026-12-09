@@ -1,0 +1,25 @@
+# EasyTier Client (主控端 / 任意外网免配置漫游备用专线) 脱敏模板
+# 部署路径建议: C:\Tools\EasyTier\config.toml (无 BOM UTF-8)
+
+hostname = "client-pc"
+ipv4 = "10.126.126.2/24"
+listeners = [
+    "udp://0.0.0.0:11010",
+    "tcp://0.0.0.0:11010",
+]
+
+[network_identity]
+network_name = "<YOUR_UNIQUE_NETWORK_NAME>"
+network_secret = "<YOUR_STRONG_RANDOM_SECRET>"
+
+# 直接填入主机公网 IPv4（或 DDNS 域名），零第三方中转依赖
+[[peer]]
+uri = "udp://<HOST_PUBLIC_IPV4>:11010"
+
+[[peer]]
+uri = "tcp://<HOST_PUBLIC_IPV4>:11010"
+
+[flags]
+dev_name = "easytier0"
+multi_thread = true
+latency_first = true
