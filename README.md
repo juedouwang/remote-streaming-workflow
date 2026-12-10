@@ -1,6 +1,6 @@
 # Free 4K/2.5K 120Hz Remote Streaming Guide
 
-> **零基础科普 + 完整可复用工作流**：不买云服务器、不充商业远控会员、不消耗梯子/VPN 流量，基于开源组合 **Apollo + Moonlight + WireGuard (IPv6) + EasyTier (IPv4)** 搭建「同城 4–5 ms 往返（单程 2 ms）+ 2.5K/4K 120–240Hz」跨网远程串流系统。
+> **零基础科普 + 完整可复用工作流**：不买云服务器、不充商业远控会员、不消耗梯子/VPN 流量，基于开源组合 **Apollo + Moonlight + WireGuard (IPv6) + EasyTier (IPv4) + StreamSync v2.1** 搭建「同城 4–5 ms 往返（单程 2 ms）+ 2.5K/4K 120–240Hz + 双向图文剪贴板 + 1 秒自动自愈」跨网远程串流系统。
 
 ---
 
@@ -17,7 +17,8 @@
 | **网络丢包率** | 视负载而定 | 0.00% | **0.00%** |
 | **额外服务器费用** | 高清高刷需会员 | **¥0** | **¥0** |
 | **VPN / 梯子流量消耗** | — | **0 字节** | **0 字节** |
-| **换网漫游能力** | 开箱即用 | **任意 Wi-Fi/热点免配置直连** | 固定常驻网络极速直连 |
+| **双向文字 + 无损截图剪贴板** | 内置 | **StreamSync v2.1（0 依赖毫秒同步）** | **StreamSync v2.1（控制面独立承载）** |
+| **IPv6 变址 / 换网漫游** | 开箱即用 | **带外控制面常驻，换网全自动接管** | **1 秒本地监听自动热更新 + 纯 IPv4 自动降级/回切** |
 
 ---
 
@@ -26,30 +27,33 @@
 ```mermaid
 flowchart LR
     subgraph Client["主控端（家里笔记本 / 平板）"]
-        ML["Moonlight 客户端<br/>2560x1600@120Hz / 硬件解码"]
-        WG_C["WireGuard 虚拟网卡 wg_v6<br/>10.126.127.2/24"]
-        ET_C["EasyTier 虚拟网卡 easytier0<br/>10.126.126.2/24"]
-        ML --> WG_C
-        ML -. "出门换网备用" .-> ET_C
+        ML["Moonlight 客户端<br/>2560x1600@120Hz / 锁死 10.126.127.1"]
+        SS_C["StreamSync v2.1 客户端<br/>1s 本地 IP 监听 + 双向图文剪贴板"]
+        WG_C["WireGuard 数据面 wg_v6<br/>10.126.127.2/24"]
+        ET_C["EasyTier 控制面 easytier0<br/>10.126.126.2/24"]
+        ML ==> WG_C
+        SS_C --> ET_C
+        SS_C -. "自动热更新 Endpoint" .-> WG_C
     end
 
     subgraph Net["直连公网（0 中转服务器 / 0 VPN 流量）"]
-        V6["IPv6 同城直连口<br/>固定端口 51820 双向打洞<br/>往返 4–5 ms"]
-        V4["IPv4 点对点直连<br/>端口 11010<br/>往返 ~20 ms"]
+        V6["IPv6 同城直连口（数据面）<br/>固定端口 51820 双向打洞<br/>往返 4–5 ms（纯 IPv4 网自动降级）"]
+        V4["IPv4 点对点直连（带外控制面）<br/>端口 11010<br/>往返 ~20 ms / 全网漫游打底"]
     end
 
     subgraph Host["被控端（学校 / 公司高性能主机）"]
         WG_H["WireGuard 内核驱动 wg_v6<br/>10.126.127.1/24"]
-        ET_H["EasyTier 虚拟网卡 easytier0<br/>10.126.126.1/24"]
-        FW["Windows 防火墙隔离<br/>Apollo 仅对虚拟内网开放"]
-        AP["Apollo 服务端 + SudoMaker 虚拟屏<br/>NVENC 硬编 / 120Hz 1:1 锁定"]
-        WG_H --> FW
-        ET_H --> FW
-        FW --> AP
+        ET_H["EasyTier 控制面 easytier0<br/>10.126.126.1/24"]
+        FW["防火墙严格隔离<br/>Apollo 仅放行 127 + 显式拦截 126<br/>StreamSync 51821 放行 126/127"]
+        AP["Apollo + SudoMaker 虚拟屏<br/>NVENC 硬编 / 120Hz 1:1 锁定"]
+        SS_H["StreamSync v2.1 服务端<br/>热更新 wg_v6 + 双向剪贴板"]
+        WG_H ==> FW ==> AP
+        ET_H --> FW --> SS_H
+        SS_H -. "66ms 热更新 Endpoint" .-> WG_H
     end
 
-    WG_C <== "UDP 51820" ==> V6 <== "UDP 51820" ==> WG_H
-    ET_C <-. "UDP 11010" .-> V4 <-. "UDP 11010" .-> ET_H
+    WG_C <== "UDP 51820（仅视频流）" ==> V6 <== "UDP 51820" ==> WG_H
+    ET_C <-. "UDP 11010（控制/剪贴板）" .-> V4 <-. "UDP 11010" .-> ET_H
 ```
 
 ---
@@ -59,10 +63,10 @@ flowchart LR
 ```mermaid
 flowchart TD
     S0["阶段 0：硬件与网络体检<br/>测上传带宽、公网 IPv4/IPv6、NAT、tracert -4/-6"] --> S1["阶段 1：代理分流防护<br/>Clash Verge TUN 仅管 Fake-IP + 进程 DIRECT"]
-    S1 --> S2["阶段 2：被控端串流与安全隔离<br/>装 Apollo + 防火墙锁死仅虚拟内网访问"]
-    S2 --> S3["阶段 3：双隧道部署<br/>WireGuard IPv6 主力线 + EasyTier IPv4 备用线"]
+    S1 --> S2["阶段 2：被控端串流与防漂移隔离<br/>装 Apollo + 防火墙锁死仅 127 + 显式拦截 126"]
+    S2 --> S3["阶段 3：双隧道 + StreamSync 控制面<br/>WireGuard 数据面 + EasyTier 控制面 + 双向剪贴板/1s 自愈"]
     S3 --> S4["阶段 4：主控端配对与手感调优<br/>PIN Pairing + 本地硬件鼠标 + 1:1 刷新率对齐"]
-    S4 --> S5["阶段 5：五项定量验收<br/>延迟 / 丢包 / 2s 网卡流量差值 / 内核路由 / 安全审计"]
+    S4 --> S5["阶段 5：六项定量验收<br/>延迟 / 丢包 / 2s 流量分离 / 防火墙 / 内核路由 / 剪贴板"]
 ```
 
 ---
@@ -71,11 +75,11 @@ flowchart TD
 
 | 文件 / 目录 | 内容说明 |
 | :--- | :--- |
-| [docs/01-network-principles.md](docs/01-network-principles.md) | **零基础科普篇**：大白话讲透 4 类 IP、NAT 与防火墙打洞、IPv4 绕路 vs IPv6 直连、Clash 0 流量原理、实体屏自动黑屏原理 |
-| [docs/02-deployment-workflow.md](docs/02-deployment-workflow.md) | **六阶段实战部署工作流**：从体检、部署、配对、3 种实体屏策略选择到 5 项定量验收的完整可复用 SOP |
-| [docs/03-troubleshooting.md](docs/03-troubleshooting.md) | **踩坑与果冻效应排障手册**：收录 10 个真实踩坑案例（144Hz→120fps 拍频果冻、扩展空副屏、BOM/10022/MTU 等） |
-| [configs/](configs/) | **脱敏配置模板**：WireGuard、EasyTier、Clash Verge (`Merge.yaml` / `Script.js`) 直接替换占位符即可用 |
-| [scripts/](scripts/) | **检测与验收脚本**：环境只读体检、IPv6 固定端口双向打洞测速、端到端健康与 0 VPN 流量验收 |
+| [docs/01-network-principles.md](docs/01-network-principles.md) | **零基础科普篇**：大白话讲透 4 类 IP、NAT/防火墙打洞、IPv6 前后缀与临时隐私轮换、控制面/数据面分离与 1 秒自愈原理 |
+| [docs/02-deployment-workflow.md](docs/02-deployment-workflow.md) | **六阶段实战部署工作流**：从体检、部署、防漂移锁 127、StreamSync 双向图文剪贴板部署到 6 项定量验收的完整 SOP |
+| [docs/03-troubleshooting.md](docs/03-troubleshooting.md) | **踩坑与果冻效应排障手册**：收录 14 个真实踩坑案例（果冻拍频、mDNS 漂移回 126、IPv6 24h 断联、Session 0 剪贴板隔离、60s 静默超时等） |
+| [configs/](configs/) | **脱敏配置模板**：WireGuard、EasyTier、StreamSync (`host`/`client`)、Clash Verge (`Merge.yaml` / `Script.js`) |
+| [scripts/](scripts/) | **运维与守护脚本**：环境体检、IPv6 打洞测速、`stream_sync.py` (v2.1)、防漂移锁 127 防火墙脚本、计划任务安装脚本与健康验收脚本 |
 
 ---
 

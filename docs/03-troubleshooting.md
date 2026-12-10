@@ -1,6 +1,6 @@
 # 03. 实战踩坑与“果冻效应”排障手册
 
-> 以下 10 个案例全部来自真实跨网部署中的实测排障记录，遵循**“先查日志和底层指标，绝不盲目调参”**的排查逻辑。
+> 以下 14 个案例全部来自真实跨网部署中的实测排障记录，遵循**“先查日志和底层指标，绝不盲目调参”**的排查逻辑。
 
 ---
 
@@ -94,3 +94,42 @@
   ```powershell
   [System.IO.File]::WriteAllText($path, $content.Replace("`r`n", "`n"), (New-Object System.Text.UTF8Encoding $false))
   ```
+
+---
+
+## 四、 长期稳定运行、防漂移与剪贴板类问题
+
+### 坑 11：昨天还 4 ms 丝滑直连，隔天 `10.126.127.1` 突然彻底连不上（但 `126` 通）
+
+* **根因**：Windows 默认启用 IPv6 临时隐私扩展，网卡每隔 ~24 小时自动轮换一个新的 `Random` 临时 IPv6 地址作为对外出口，导致主机端 WireGuard 里记录的旧 IPv6 失效、双方防火墙打洞对不上号。
+* **根治解法（双保险）**：
+  1. 在客户端管理员 PowerShell 运行 `netsh interface ipv6 set privacy state=disabled`，关闭随机临时 IPv6 轮换（下次网络刷新后固定使用永久 `Link` 后缀）。
+  2. 部署 [scripts/stream_sync.py](../scripts/stream_sync.py)（v2.1）：即使未来光猫重拨或出门换 Wi-Fi/热点导致 IPv6 前缀变化，也会在 **1 秒内**通过 `10.126.126.1` 自动向主机热更新 WireGuard Endpoint。
+
+---
+
+### 坑 12：Moonlight 明明只加了 `10.126.127.1`，过一会儿却偷偷漂移到 `10.126.126.1`（延迟涨回 20 ms）
+
+* **根因（双重叠加）**：
+  1. 主机端 mDNS（`UDP 5353`）会在所有虚拟网卡上广播 Apollo 地址，Moonlight 收到 `easytier0`（`10.126.126.1`）的广播后，若 `127` 短暂抖动就会自动把活动地址切过去且不再切回。
+  2. 即使你把防火墙规则里删掉了 `10.126.126.0/24`，只要还留着 **`LocalSubnet`**，Windows 会把 `easytier0` 虚拟网卡所在网段也视作 `LocalSubnet` 自动放行！
+* **彻底解法**：运行 [scripts/04_lock_apollo_127.ps1](../scripts/04_lock_apollo_127.ps1)——把 Apollo 允许规则严格收缩为**仅 `10.126.127.0/24`**（删除 `LocalSubnet`），并追加显式 **`Apollo-Block-126` 拒绝规则**，从系统底层彻底锁死 Moonlight 只能走 `10.126.127.1`。
+
+---
+
+### 坑 13：停掉商业远控后 Moonlight 剪贴板文字/图片不互通；且用 Windows Service 跑脚本读不到剪贴板
+
+* **根因**：
+  1. 原生 `moonlight-qt` 协议不支持剪贴板同步（之前能粘贴往往是因为商业远控软件还在后台运行）。
+  2. Windows 出于安全机制实行 **Session 0 隔离**：以 `LocalSystem` 身份运行的普通 Windows Service 无法访问用户桌面的剪贴板；而直接热更新 WireGuard（`wg.exe set`）又必须具备管理员权限。
+* **解法**：使用 [scripts/stream_sync.py](../scripts/stream_sync.py)（纯标准库 + 64 位安全 Win32 `ctypes`，支持 `CF_UNICODETEXT` 文本及 `CF_DIB`/`PNG` 无损截图，zlib 压缩 + SHA-256 防回环），并通过 [scripts/05_install_streamsync_task.ps1](../scripts/05_install_streamsync_task.ps1) 注册为 **`LogonType Interactive + RunLevel Highest`** 计划任务，以 `pythonw.exe` 静默运行。
+
+---
+
+### 坑 14：IPv6 变动后，自动同步脚本傻等 60 秒才恢复连接
+
+* **根因**：如果同步脚本优先连在 `10.126.127.1`（WireGuard 隧道内）且 TCP 超时设为 60 秒，那么 IPv6 变动导致 `127` 静默断包时，控制连接自己也会卡死在 `recv()` 里干等满 60 秒才触发重连。
+* **解法（StreamSync v2.1 控制面分离）**：
+  1. 客户端 `config.json` 将 `host_targets` 改为 **`["10.126.126.1", "10.126.127.1"]`**，让控制面独立常驻在 `126` 上；
+  2. 后台线程每 **1 秒**纯本地探测一次系统出口 IPv6/IPv4（0 网络包），变化时立刻发 `v6_sync`；
+  3. 同步把死链兜底超时缩至 `10s`、心跳缩至 `3s`——既不会误杀大截图传输，又能实现同网换 IPv6 约 **1.1 秒无感自愈**。

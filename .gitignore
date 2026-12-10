@@ -1,10 +1,12 @@
 # Never commit real configs, keys, or personal logs
 *.conf
 *.toml
+config.json
 *keys*.json
 *creds*.json
 *.log
 *.bak
+*.v2bak
 *.msi
 *.exe
 *.zip

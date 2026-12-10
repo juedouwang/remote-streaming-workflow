@@ -1,6 +1,6 @@
 # 02. 六阶段可复用部署工作流（SOP）
 
-> 按顺序完成以下 6 个阶段，即可在任意两台 Windows 电脑之间稳定复现「主力 WireGuard IPv6 低延迟 + 备用 EasyTier IPv4 全网漫游 + Apollo 虚拟屏 1:1 高刷 + 0 VPN 流量」架构。
+> 按顺序完成以下 6 个阶段，即可在任意两台 Windows 电脑之间稳定复现「WireGuard IPv6 数据面（4–5 ms 锁死不漂移）+ EasyTier IPv4 带外控制面 + StreamSync v2.1（双向图文剪贴板 & 1 秒自动自愈）+ Apollo 虚拟屏 1:1 高刷 + 0 VPN 流量」架构。
 
 ---
 
@@ -37,14 +37,10 @@
 
 1. 从 GitHub `ClassicOldSong/Apollo` 下载并安装最新版 Windows 安装包（自带 `SudoMaker Virtual Display` 驱动与 `ApolloService` 开机服务）。
 2. 浏览器访问 `https://localhost:47990` 设置后台管理员账号密码。
-3. **管理员 PowerShell 执行防火墙隔离**（防止主机公网 IP 暴露桌面端口）：
+3. **管理员 PowerShell 执行防漂移防火墙隔离**（防止公网暴露，并彻底杜绝 Moonlight 通过 mDNS 漂移回 20 ms 的 `126` 通道）：
+   * 直接运行 [scripts/04_lock_apollo_127.ps1](../scripts/04_lock_apollo_127.ps1)（会将 Apollo 严格锁死在 `10.126.127.0/24` 并添加显式 `Apollo-Block-126` 拦截规则，同时在 `126`/`127` 双网段放行 `StreamSync` TCP `51821`），随后放行基础隧道端口：
 
 ```powershell
-# 锁定 Apollo 仅允许虚拟内网和本地局域网访问
-Get-NetFirewallRule -Direction Inbound | Where-Object { $_.DisplayName -match 'Apollo|Sunshine' } | ForEach-Object {
-    Set-NetFirewallRule -Name $_.Name -RemoteAddress @("10.126.126.0/24", "10.126.127.0/24", "LocalSubnet") -Action Allow -Enabled True
-}
-
 # 放行 WireGuard 与 EasyTier 加密隧道端口及虚拟内网 Ping
 New-NetFirewallRule -DisplayName "WireGuard-UDP-51820" -Direction Inbound -Action Allow -Protocol UDP -LocalPort 51820 -Profile Any
 New-NetFirewallRule -DisplayName "EasyTier-UDP-11010"  -Direction Inbound -Action Allow -Protocol UDP -LocalPort 11010 -Profile Any
@@ -67,13 +63,17 @@ New-NetFirewallRule -DisplayName "Stream-VLAN-ICMP"    -Direction Inbound -Actio
    $psk      = & $wg genpsk
    ```
 3. 参照 [configs/wg_host.conf.example](../configs/wg_host.conf.example) 与 [configs/wg_client.conf.example](../configs/wg_client.conf.example) 分别在两端写入 `C:\Tools\WireGuard\wg_v6.conf`（**务必保留 `MTU = 1380` 与 `PersistentKeepalive = 20`**，并使用无 BOM UTF-8 编码）。
-4. 客户端同样放行入站 `UDP 51820`，随后两端在管理员 PowerShell 中安装并启动内核隧道服务：
+4. **客户端关闭 IPv6 临时隐私地址轮换**（避免每 24 小时后缀变动导致断联）并放行入站 `UDP 51820`，随后两端在管理员 PowerShell 中安装并启动内核隧道服务：
    ```powershell
+   # 仅客户端运行：关闭 Windows 24h 临时随机 IPv6，固定使用永久 Link 地址（重连 Wi-Fi 后生效）
+   netsh interface ipv6 set privacy state=disabled
+
+   # 两端运行：注册并启动 WireGuard 内核服务
    & "C:\Program Files\WireGuard\wireguard.exe" /installtunnelservice "C:\Tools\WireGuard\wg_v6.conf"
    ```
 5. 在客户端执行 `ping -n 6 10.126.127.1`，验证同城低延迟与 0% 丢包。
 
-### 3.2 备用漫游线：EasyTier IPv4（`10.126.126.0/24`，任意外网免配置漫游）
+### 3.2 带外控制面：EasyTier IPv4（`10.126.126.0/24`，全网漫游信令通道）
 
 1. 两端从 GitHub `EasyTier/EasyTier` 下载 `easytier-windows-x86_64-*.zip`，解压至 `C:\Tools\EasyTier\`。
 2. 参照 [configs/easytier_host.toml.example](../configs/easytier_host.toml.example) 与 [configs/easytier_client.toml.example](../configs/easytier_client.toml.example) 写入 `C:\Tools\EasyTier\config.toml`（注意 `listeners` **只写 `0.0.0.0:11010`**，不要重复写 `[::]:11010`）。
@@ -85,6 +85,23 @@ New-NetFirewallRule -DisplayName "Stream-VLAN-ICMP"    -Direction Inbound -Actio
    ```
 4. 在客户端验证 `C:\Tools\EasyTier\easytier-cli.exe peer` 显示 `p2p` 且 `ping 10.126.126.1` 畅通。
 
+### 3.3 StreamSync v2.1：双向图文剪贴板 + 1 秒自动自愈（零第三方依赖）
+
+1. 将 [scripts/stream_sync.py](../scripts/stream_sync.py) 复制到两端的 `C:\Tools\StreamSync\stream_sync.py`。
+2. 参照 [configs/streamsync_host.json.example](../configs/streamsync_host.json.example) 与 [configs/streamsync_client.json.example](../configs/streamsync_client.json.example) 分别生成两端的 `C:\Tools\StreamSync\config.json`（使用相同的 32 位随机 `auth_token`，客户端 `host_targets` 保持 **`["10.126.126.1", "10.126.127.1"]`** 以优先常驻带外控制面）。
+3. 运行自检验证 64 位剪贴板 API 与本地 IP 探测：
+   ```powershell
+   python C:\Tools\StreamSync\stream_sync.py --self-test
+   ```
+4. 在两端分别运行 [scripts/05_install_streamsync_task.ps1](../scripts/05_install_streamsync_task.ps1) 注册为**交互式高权限计划任务**（开机登录自动以 `pythonw.exe` 无黑窗运行，同时解决 Session 0 无法访问剪贴板与 `wg.exe set` 需要管理员权限的矛盾）：
+   ```powershell
+   # 主机端
+   .\scripts\05_install_streamsync_task.ps1 -Mode host -WorkDir "C:\Tools\StreamSync"
+   # 客户端
+   .\scripts\05_install_streamsync_task.ps1 -Mode client -WorkDir "C:\Tools\StreamSync"
+   ```
+5. 查看两端 `C:\Tools\StreamSync\stream_sync.log`，确认客户端已连上 `10.126.126.1:51821` 并完成首次双向 `WireGuard hot-updated`，试一下文字和 `Win+Shift+S` 截图复制粘贴即可验证双向秒同步。
+
 ---
 
 ## 阶段 4：Moonlight 配对、防果冻调优与实体屏策略
@@ -95,7 +112,13 @@ New-NetFirewallRule -DisplayName "Stream-VLAN-ICMP"    -Direction Inbound -Actio
 3. 浏览器打开 `https://10.126.127.1:47990` → 顶部 **`PIN`** → **切到右边的 `PIN Pairing` 标签**（不要停在默认的 `OTP Pairing`）→ 填入 Moonlight 弹出的 4 位 PIN 码并提交。
 
 > [!TIP]
-> **Moonlight 同 UUID 合并机制**：`10.126.127.1` 和 `10.126.126.1` 指向同一台主机（相同 UUID），Moonlight 只会显示一个图标，并把你最后一次通过 `+` 添加的地址记住为默认地址。以后出门换热点/酒店 Wi-Fi 连不上 `10.126.127.1` 时，点 `+` 输入 `10.126.126.1` 即可免重配对秒切备用线；回家后再点 `+` 输回 `10.126.127.1` 即可切回主力线。
+> **永远只认 `10.126.127.1`**：在启用 `Apollo-Block-126` 防火墙锁定与 `StreamSync v2.1` 后，Moonlight 永远只需保留 **`10.126.127.1`** 这一个地址——无论是家里永久 IPv6、出门换手机热点（新 IPv6），还是酒店纯 IPv4 Wi-Fi，`StreamSync` 都会在后台通过 `126` 控制面自动热切换 `wg_v6` 底层出口，完全不需要在 Moonlight 里手动切 IP。
+
+### 4.1.1 日常切回本地电脑快捷键（不用断开串流）
+* **`Ctrl + Alt + Shift + Z`**：瞬间释放/重新捕获鼠标和键盘焦点，之后直接 `Alt + Tab` 或 `Win + D` 即可无缝切回本地电脑桌面（串流在后台不断开）。
+* **`Ctrl + Alt + Shift + M`**：随时切换全屏 / 窗口化模式。
+* **`Ctrl + Alt + Shift + S`**：打开 / 关闭实时延迟与帧率统计浮层。
+* **`Ctrl + Alt + Shift + Q`**：主动结束当前串流窗口（远程软件继续在主机后台运行）。
 
 ### 4.2 客户端防果冻 4 项核心设置（Moonlight 齿轮菜单）
 * **分辨率**：设为客户端屏幕**原生分辨率**（点对点最清晰，如 `2560×1600` 或 `3840×2160`）。
@@ -119,15 +142,16 @@ New-NetFirewallRule -DisplayName "Stream-VLAN-ICMP"    -Direction Inbound -Actio
 
 ---
 
-## 阶段 5：五项端到端定量验收
+## 阶段 5：六项端到端定量验收
 
-串流连接成功后，在主机端运行 [scripts/03_verify_stream_health.ps1](../scripts/03_verify_stream_health.ps1)，同时在客户端按 `Ctrl + Alt + Shift + S` 打开 Moonlight 统计浮层，核对以下 **5 项全绿**：
+串流连接成功后，在主机端运行 [scripts/03_verify_stream_health.ps1](../scripts/03_verify_stream_health.ps1)，同时在客户端按 `Ctrl + Alt + Shift + S` 打开 Moonlight 统计浮层，核对以下 **6 项全绿**：
 
-1. **三项服务全绿**：`ApolloService`、`WireGuardTunnel$wg_v6`、`easytier` 均为 `Running / Automatic`。
+1. **三项服务 + 守护任务全绿**：`ApolloService`、`WireGuardTunnel$wg_v6`、`easytier` 均为 `Running / Automatic`，且计划任务 `StreamSyncHost` / `StreamSyncClient` 状态为 `Running`。
 2. **刷新率严格 1:1**：Apollo `sunshine.log` 显示 `Display refresh rate [120Hz]` 且 `Requested frame rate [120fps]`，且 `Offset: 0x0`（无意外扩展错屏）。
-3. **2 秒实时网卡流量差值确认走主力线**：`wg_v6` 出现实时发送码率，而 `easytier0` 实时发送为 `0.0 KB`。
-4. **内核路由确认 0 VPN 流量**：`Find-NetRoute` 显示虚拟 IP 走 `wg_v6`/`easytier0`，外层公网 IPv6/IPv4 直接走物理宽带网卡，不经 `Mihomo`。
-5. **客户端浮层健康值**：网络丢包 `0.00%`、抖动丢包 `0.00%`、解码时间 `< 3 ms`、同城 IPv6 延迟 `4–6 ms`。
+3. **2 秒实时网卡流量差值确认控制/数据彻底分离**：`wg_v6` 承载全部实时视频流码率（数千 KB / 2s），而 `easytier0` 仅有极轻量心跳（`< 5 KB / 2s`，0 视频流量）。
+4. **防火墙防漂移审计**：Apollo 允许规则仅包含 `10.126.127.0/24`（无 `LocalSubnet`），且存在显式 `Apollo-Block-126 (Block)` 规则。
+5. **内核路由确认 0 VPN 流量**：`Find-NetRoute` 显示虚拟 IP 走 `wg_v6`/`easytier0`，外层公网 IPv6/IPv4 直接走物理宽带网卡，不经 `Mihomo`。
+6. **客户端浮层与剪贴板健康值**：网络丢包 `0.00%`、抖动丢包 `0.00%`、解码时间 `< 3 ms`、同城 IPv6 延迟 `4–6 ms`，且双向复制文字与截图秒同步。
 
 ---
 

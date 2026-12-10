@@ -13,9 +13,12 @@ param(
     [string]$ClientPublicIPv4 = ""
 )
 
-Write-Host "=== 1. Core Services ===" -ForegroundColor Cyan
+Write-Host "=== 1. Core Services & StreamSync Task ===" -ForegroundColor Cyan
 Get-Service ApolloService, "WireGuardTunnel`$$WgInterface", easytier -ErrorAction SilentlyContinue |
     Select-Object Name, Status, StartType |
+    Format-Table -AutoSize
+Get-ScheduledTask -TaskName "StreamSyncHost" -ErrorAction SilentlyContinue |
+    Select-Object TaskName, State |
     Format-Table -AutoSize
 
 Write-Host "=== 2. Active Windows Screens ===" -ForegroundColor Cyan
@@ -24,7 +27,7 @@ Add-Type -AssemblyName System.Windows.Forms
     Select-Object DeviceName, Primary, Bounds |
     Format-Table -AutoSize
 
-Write-Host "=== 3. Live 2s Interface Traffic Delta (Verify Stream Rides on $WgInterface) ===" -ForegroundColor Cyan
+Write-Host "=== 3. Live 2s Interface Traffic Delta (Video on $WgInterface; Control-only on $EtInterface) ===" -ForegroundColor Cyan
 $s1 = Get-NetAdapterStatistics -Name $WgInterface, $EtInterface -ErrorAction SilentlyContinue
 Start-Sleep -Seconds 2
 $s2 = Get-NetAdapterStatistics -Name $WgInterface, $EtInterface -ErrorAction SilentlyContinue
@@ -58,10 +61,10 @@ if (Test-Path $log) {
         ForEach-Object { $_.Line }
 }
 
-Write-Host "=== 6. Apollo Inbound Firewall Scope Audit ===" -ForegroundColor Cyan
+Write-Host "=== 6. Apollo & StreamSync Inbound Firewall Scope Audit ===" -ForegroundColor Cyan
 Get-NetFirewallRule -Direction Inbound -ErrorAction SilentlyContinue |
-    Where-Object { $_.DisplayName -match 'Apollo|Sunshine' } |
+    Where-Object { $_.DisplayName -match 'Apollo|Sunshine|StreamSync' } |
     ForEach-Object {
         $af = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $_
-        [PSCustomObject]@{ Name = $_.DisplayName; Enabled = $_.Enabled; Remote = ($af.RemoteAddress -join ',') }
+        [PSCustomObject]@{ Name = $_.DisplayName; Action = $_.Action; Enabled = $_.Enabled; Remote = ($af.RemoteAddress -join ',') }
     } | Format-Table -AutoSize
