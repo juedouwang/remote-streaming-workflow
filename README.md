@@ -1,6 +1,6 @@
 # Free 4K/2.5K 120Hz Remote Streaming Guide
 
-> **零基础科普 + 完整可复用工作流**：不买云服务器、不充商业远控会员、不消耗梯子/VPN 流量，基于开源组合 **Apollo + Moonlight + WireGuard (IPv6) + EasyTier (IPv4) + StreamSync v2.1** 搭建「同城 4–5 ms 往返（单程 2 ms）+ 2.5K/4K 120–240Hz + 双向图文剪贴板 + 1 秒自动自愈」跨网远程串流系统。
+> **零基础科普 + 完整可复用工作流**：不买云服务器、不充商业远控会员、不消耗梯子/VPN 流量，基于开源组合 **Apollo + Moonlight + WireGuard (IPv6) + EasyTier (IPv4) + StreamSync v2.2** 搭建「同城 4–5 ms 往返（单程 2 ms）+ 2.5K/4K 120–240Hz + 双向图文剪贴板 + 1 秒防回弹自愈」跨网远程串流系统。
 
 ---
 
@@ -77,9 +77,9 @@ flowchart TD
 | :--- | :--- |
 | [docs/01-network-principles.md](docs/01-network-principles.md) | **零基础科普篇**：大白话讲透 4 类 IP、NAT/防火墙打洞、IPv6 前后缀与临时隐私轮换、控制面/数据面分离与 1 秒自愈原理 |
 | [docs/02-deployment-workflow.md](docs/02-deployment-workflow.md) | **六阶段实战部署工作流**：从体检、部署、防漂移锁 127、StreamSync 双向图文剪贴板部署到 6 项定量验收的完整 SOP |
-| [docs/03-troubleshooting.md](docs/03-troubleshooting.md) | **踩坑与果冻效应排障手册**：收录 14 个真实踩坑案例（果冻拍频、mDNS 漂移回 126、IPv6 24h 断联、Session 0 剪贴板隔离、60s 静默超时等） |
+| [docs/03-troubleshooting.md](docs/03-troubleshooting.md) | **踩坑与果冻效应排障手册**：收录 15 个真实踩坑案例（果冻拍频、mDNS 漂移、IPv6 24h 断联、Session 0 剪贴板隔离、在途包漫游回弹等） |
 | [configs/](configs/) | **脱敏配置模板**：WireGuard、EasyTier、StreamSync (`host`/`client`)、Clash Verge (`Merge.yaml` / `Script.js`) |
-| [scripts/](scripts/) | **运维与守护脚本**：环境体检、IPv6 打洞测速、`stream_sync.py` (v2.1)、防漂移锁 127 防火墙脚本、计划任务安装脚本与健康验收脚本 |
+| [scripts/](scripts/) | **运维与守护脚本**：环境体检、IPv6 打洞测速、`stream_sync.py` (v2.2)、防漂移锁 127 防火墙脚本、计划任务安装脚本与健康验收脚本 |
 
 ---
 

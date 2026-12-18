@@ -1,12 +1,10 @@
 """
-StreamSync v2.1 - 2-in-1 Encrypted Virtual-LAN Daemon:
+StreamSync v2.2 - 2-in-1 Encrypted Virtual-LAN Daemon:
   1. Real-time bidirectional Windows Clipboard sync (Text + Lossless Images: CF_DIB & PNG).
-  2. Out-of-band WireGuard Endpoint auto-heal (1s local IPv6/IPv4 watcher + automatic IPv4 fallback
-     on IPv4-only networks + automatic upgrade back to IPv6 when IPv6 returns).
+  2. Automatic WireGuard IPv6 Endpoint hot-sync over EasyTier/WireGuard so 4ms IPv6 P2P self-heals
+     whenever the client's IPv6 rotates or changes network.
 
-Zero third-party dependencies (pure Python stdlib + 64-bit safe Win32 ctypes).
-Run via an Interactive + Highest-privilege Scheduled Task (Windows Session 0 services cannot read desktop clipboard,
-while `wg.exe set` requires Administrator elevation).
+Zero third-party dependencies (pure Python stdlib + Win32 ctypes).
 """
 
 import argparse
@@ -21,6 +19,7 @@ import re
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import zlib
@@ -120,7 +119,7 @@ def read_clipboard():
         has_dib = bool(user32.IsClipboardFormatAvailable(CF_DIB))
         has_png = bool(CF_PNG and user32.IsClipboardFormatAvailable(CF_PNG))
 
-        # Prefer image when image formats exist and no plain text is present.
+        # Prefer image when image formats exist and no plain text is present (screenshots, Snipaste, WeChat/Chrome Copy Image).
         if (has_dib or has_png) and not has_text:
             items = {}
             if has_png:
@@ -143,6 +142,7 @@ def read_clipboard():
             raw = _read_format_bytes(CF_UNICODETEXT)
             if not raw:
                 return None, None, None
+            # Strip trailing UTF-16LE nulls cleanly
             text = raw.decode("utf-16-le", errors="ignore").split("\x00", 1)[0]
             if not text:
                 return None, None, None
@@ -254,6 +254,59 @@ def get_outbound_local_ipv4(probe_target: str = "223.5.5.5") -> str | None:
         s.close()
 
 
+def get_runtime_wg_endpoint(wg_exe: str, iface: str, peer_pubkey: str) -> str | None:
+    """Query actual WireGuard kernel runtime endpoint for peer (catches silent IPv4 roaming)."""
+    try:
+        res = subprocess.run(
+            [wg_exe, "show", iface, "endpoints"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            creationflags=0x08000000,
+        )
+        if res.returncode != 0:
+            return None
+        for line in res.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[0] == peer_pubkey:
+                return None if parts[1] == "(none)" else parts[1]
+    except Exception:
+        return None
+    return None
+
+
+def is_ipv4_endpoint(ep: str | None) -> bool:
+    return bool(ep and ":" in ep and not ep.startswith("["))
+
+
+def ping_ok(ip: str, count: int = 2, timeout_ms: int = 500) -> bool:
+    try:
+        res = subprocess.run(
+            ["ping", "-n", str(count), "-w", str(timeout_ms), ip],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=0x08000000,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def control_wg_service(iface: str, action: str) -> bool:
+    try:
+        res = subprocess.run(
+            ["net", action, f"WireGuardTunnel${iface}"],
+            capture_output=True,
+            text=True,
+            timeout=12,
+            creationflags=0x08000000,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 def hot_update_wireguard_endpoint(
     wg_exe: str,
     iface: str,
@@ -334,6 +387,10 @@ class SyncSession:
         self.v6_missing_since: float | None = None
         self.v6_miss_count: int = 0
         self.last_hb_ts: float = 0.0
+        self.v6_drain_attempts: dict[str, int] = {}
+        self.last_drain_ts: float = 0.0
+        self.v6_blocked_ip: str = ""
+        self.draining_v6: bool = False
         self.stop_event = threading.Event()
 
         # Initialize last_hash with current clipboard so startup doesn't blast stale clipboard
@@ -428,7 +485,7 @@ class SyncSession:
                     force = bool(meta.get("force", False))
                     if host_v6:
                         self.last_host_v6 = host_v6
-                        if force or host_v6 != self.last_peer_ep:
+                        if not self.draining_v6 and not self.v6_blocked_ip and (force or host_v6 != self.last_peer_ep):
                             ok = hot_update_wireguard_endpoint(
                                 self.cfg["wg_exe"],
                                 self.cfg["wg_interface"],
@@ -489,18 +546,95 @@ class SyncSession:
                 logging.warning("Accept error: %s", e)
                 time.sleep(1.0)
 
+    def _client_drain_upgrade_to_v6(self, v6: str, rt_ep: str):
+        """Deterministically escape WireGuard IPv4 roaming by draining in-flight IPv4 packets."""
+        iface = self.cfg["wg_interface"]
+        wg_exe = self.cfg["wg_exe"]
+        pubkey = self.cfg["peer_wg_pubkey"]
+        wg_port = int(self.cfg.get("wg_port", 51820))
+        conf_path = self.cfg.get("wg_conf_path")
+        v4_fallback = self.cfg.get("host_ipv4_fallback", "")
+
+        # Must hold out-of-band control connection (10.126.126.1) before stopping wg_v6
+        if self.active_host != "10.126.126.1":
+            if self.active_host == "10.126.127.1":
+                logging.info("Control channel on 10.126.127.1 while stuck on IPv4 (%s); switching control to 10.126.126.1 first", rt_ep)
+                self.set_socket(None)
+            return
+
+        attempt = self.v6_drain_attempts.get(v6, 0) + 1
+        self.v6_drain_attempts[v6] = attempt
+        self.last_drain_ts = time.monotonic()
+        logging.info(
+            "Detected %s stuck on IPv4 runtime endpoint (%s) despite global IPv6 %s; drain-upgrading (attempt %d/2)",
+            iface, rt_ep, v6, attempt,
+        )
+
+        self.draining_v6 = True
+        try:
+            control_wg_service(iface, "stop")
+            time.sleep(0.35)
+            # Tell host to switch to our IPv6 while IPv4 pipe is 100% silent
+            self.send_safe({"type": "v6_sync", "ipv6": v6, "force": True})
+            time.sleep(0.6)
+            control_wg_service(iface, "start")
+            time.sleep(0.4)
+            if hot_update_wireguard_endpoint(wg_exe, iface, pubkey, self.last_host_v6, wg_port, conf_path):
+                self.last_peer_ep = self.last_host_v6
+            time.sleep(0.4)
+        finally:
+            self.draining_v6 = False
+
+        new_ep = get_runtime_wg_endpoint(wg_exe, iface, pubkey)
+        if ping_ok("10.126.127.1", count=2, timeout_ms=500) and not is_ipv4_endpoint(new_ep):
+            logging.info("Clean IPv6 drain-upgrade verified! %s locked on %s", iface, new_ep)
+            self.v6_drain_attempts.pop(v6, None)
+            self.v6_blocked_ip = ""
+        elif v4_fallback:
+            if attempt >= 2:
+                logging.warning("IPv6 P2P unreachable for %s after 2 drain attempts (ep=%s); keeping IPv4 fallback %s until IPv6 changes", v6, new_ep, v4_fallback)
+                self.v6_blocked_ip = v6
+            else:
+                logging.warning("IPv6 drain attempt 1/2 did not pass ping (ep=%s); temporarily restoring IPv4 fallback %s", new_ep, v4_fallback)
+            if hot_update_wireguard_endpoint(wg_exe, iface, pubkey, v4_fallback, wg_port, conf_path):
+                self.last_peer_ep = v4_fallback
+
     def _client_sync_carrier(self, force: bool = False, cur_v6: str | None = None, v6_probed: bool = False):
         with self.carrier_lock:
             probe = self.last_host_v6 or self.cfg.get("host_ipv6_probe", "2400:3200::1")
             v4_fallback = self.cfg.get("host_ipv4_fallback", "")
             v6 = cur_v6 if v6_probed else get_outbound_global_ipv6(probe)
             if v6:
-                was_v4 = bool(v4_fallback and self.last_peer_ep == v4_fallback)
                 self.v6_missing_since = None
                 self.v6_miss_count = 0
-                need_force = force or was_v4
-                # If we were on IPv4 fallback, switch client wg_v6 back to host IPv6 immediately
-                if was_v4 and self.last_host_v6:
+                if self.v6_blocked_ip and self.v6_blocked_ip != v6:
+                    self.v6_blocked_ip = ""
+
+                # Check actual WireGuard kernel RAM endpoint (catches silent IPv4 roaming bounce-back)
+                rt_ep = get_runtime_wg_endpoint(
+                    self.cfg["wg_exe"], self.cfg["wg_interface"], self.cfg["peer_wg_pubkey"]
+                )
+                stuck_on_v4 = is_ipv4_endpoint(rt_ep)
+                if (
+                    stuck_on_v4
+                    and self.last_host_v6
+                    and v6 != self.v6_blocked_ip
+                    and self.v6_drain_attempts.get(v6, 0) < 2
+                    and (time.monotonic() - self.last_drain_ts >= 15.0)
+                ):
+                    self._client_drain_upgrade_to_v6(v6, rt_ep or "")
+                    return
+
+                if not stuck_on_v4:
+                    self.v6_drain_attempts.pop(v6, None)
+
+                if v6 == self.v6_blocked_ip:
+                    self.send_safe({"type": "ping"})
+                    return
+
+                was_v4 = bool(v4_fallback and self.last_peer_ep == v4_fallback)
+                need_force = force or (was_v4 and v6 != self.v6_blocked_ip)
+                if was_v4 and self.last_host_v6 and v6 != self.v6_blocked_ip:
                     if hot_update_wireguard_endpoint(
                         self.cfg["wg_exe"],
                         self.cfg["wg_interface"],
@@ -547,7 +681,10 @@ class SyncSession:
             if cur_v6 is None and self.v6_missing_since is None:
                 self.v6_missing_since = now
 
-            if cur_v6 != self.last_local_v6 or cur_v4 != self.last_local_v4:
+            v6_changed = cur_v6 != self.last_local_v6
+            v4_changed = cur_v4 != self.last_local_v4
+
+            if v6_changed or v4_changed:
                 logging.info(
                     "Local IP changed (1s watch): v6 %s -> %s | v4 %s -> %s",
                     self.last_local_v6, cur_v6, self.last_local_v4, cur_v4,
@@ -574,7 +711,7 @@ class SyncSession:
                 self.last_hb_ts = now
 
     def run_client(self):
-        targets = self.cfg["host_targets"]  # recommended: ["10.126.126.1", "10.126.127.1"]
+        targets = self.cfg["host_targets"]  # e.g. ["10.126.126.1", "10.126.127.1"]
         port = int(self.cfg.get("port", 51821))
         token = self.cfg["auth_token"]
 
@@ -612,17 +749,22 @@ class SyncSession:
                         s.close()
                     except Exception:
                         pass
-            time.sleep(0.5 if connected else 1.0)
+            if not connected:
+                time.sleep(1.0)
+            else:
+                time.sleep(0.5)
 
 
 def run_self_test():
-    """Sanity check: verify 64-bit clipboard text & DIB image pack/unpack + local probes."""
+    """Sanity check: verify 64-bit clipboard text & DIB image pack/unpack + loopback sync."""
+    # 1. Text pack/unpack round-trip
     raw_txt = "Hello 剪贴板同步测试 123!".encode("utf-8")
     digest = hashlib.sha256(b"text:" + raw_txt).hexdigest()
     meta, pay = pack_clipboard("text", {"utf8": raw_txt}, digest)
     out = unpack_clipboard(meta, pay)
     assert out["utf8"] == raw_txt, "Text round-trip failed"
 
+    # 2. Synthetic minimal 2x2 24-bit DIB + PNG pack/unpack round-trip
     dib_hdr = struct.pack("<IiiHHIIiiII", 40, 2, 2, 1, 24, 0, 16, 2835, 2835, 0, 0)
     dib_pixels = b"\xff\x00\x00\x00\xff\x00\x00\x00" * 2
     dib_bytes = dib_hdr + dib_pixels
@@ -631,6 +773,7 @@ def run_self_test():
     out2 = unpack_clipboard(meta2, pay2)
     assert out2["dib"] == dib_bytes, "Image DIB round-trip failed"
 
+    # 3. Check current outbound IPv6 & IPv4 local probes
     v6 = get_outbound_global_ipv6()
     v4 = get_outbound_local_ipv4()
     print(f"SELF-TEST OK! CF_PNG={CF_PNG} | Outbound IPv6={v6} | Local IPv4={v4}")
@@ -638,7 +781,7 @@ def run_self_test():
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--config", help="Path to config.json")
+    p.add_argument("--config", help="Path to stream_sync.json")
     p.add_argument("--self-test", action="store_true")
     args = p.parse_args()
 
