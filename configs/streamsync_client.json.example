@@ -13,5 +13,9 @@
   "wg_conf_path": "C:\\Tools\\WireGuard\\wg_v6.conf",
   "host_ipv6_probe": "<HOST_PUBLIC_IPV6>",
   "host_ipv4_fallback": "<HOST_PUBLIC_IPV4>",
+  "mic_enabled": true,
+  "mic_port": 51822,
+  "mic_target_host": "10.126.127.1",
+  "mic_gate_mode": "apollo",
   "log_path": "C:\\Tools\\StreamSync\\stream_sync.log"
 }

@@ -12,5 +12,10 @@
   "peer_wg_pubkey": "<CLIENT_WG_PUBLIC_KEY>",
   "wg_port": 51820,
   "wg_conf_path": "C:\\Tools\\WireGuard\\wg_v6.conf",
+  "mic_enabled": true,
+  "mic_port": 51822,
+  "mic_output_device": "cable input",
+  "mic_gate_mode": "apollo",
+  "apollo_log_path": "C:\\Program Files\\Apollo\\config\\sunshine.log",
   "log_path": "C:\\Tools\\StreamSync\\stream_sync.log"
 }

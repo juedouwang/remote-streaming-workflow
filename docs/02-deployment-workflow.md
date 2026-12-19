@@ -85,22 +85,24 @@ New-NetFirewallRule -DisplayName "Stream-VLAN-ICMP"    -Direction Inbound -Actio
    ```
 4. 在客户端验证 `C:\Tools\EasyTier\easytier-cli.exe peer` 显示 `p2p` 且 `ping 10.126.126.1` 畅通。
 
-### 3.3 StreamSync v2.1：双向图文剪贴板 + 1 秒自动自愈（零第三方依赖）
+### 3.3 StreamSync v3.0：双向图文剪贴板 + 1 秒自动自愈 + 虚拟麦克风透传（零第三方依赖）
 
-1. 将 [scripts/stream_sync.py](../scripts/stream_sync.py) 复制到两端的 `C:\Tools\StreamSync\stream_sync.py`。
-2. 参照 [configs/streamsync_host.json.example](../configs/streamsync_host.json.example) 与 [configs/streamsync_client.json.example](../configs/streamsync_client.json.example) 分别生成两端的 `C:\Tools\StreamSync\config.json`（使用相同的 32 位随机 `auth_token`，客户端 `host_targets` 保持 **`["10.126.126.1", "10.126.127.1"]`** 以优先常驻带外控制面）。
-3. 运行自检验证 64 位剪贴板 API 与本地 IP 探测：
+1. **（可选，开启远程语音输入时）主机端安装 VB-CABLE 虚拟麦克风**：
+   * 从官方网站 `https://vb-audio.com/Cable/` 下载官方 `VBCABLE_Driver_Pack*.zip` 并解压，运行 [scripts/06_setup_virtual_mic_host.ps1](../scripts/06_setup_virtual_mic_host.ps1)（自动静默装驱动、将 `CABLE Output` 设为默认麦克风、**还原默认扬声器以防回声**，并在防火墙开放 `UDP 51822` 仅限虚拟内网）。
+2. 将 [scripts/stream_sync.py](../scripts/stream_sync.py) 复制到两端的 `C:\Tools\StreamSync\stream_sync.py`。
+3. 参照 [configs/streamsync_host.json.example](../configs/streamsync_host.json.example) 与 [configs/streamsync_client.json.example](../configs/streamsync_client.json.example) 分别生成两端的 `C:\Tools\StreamSync\config.json`（使用相同的 32 位随机 `auth_token`，客户端 `host_targets` 保持 **`["10.126.126.1", "10.126.127.1"]`** 以优先常驻带外控制面；`mic_gate_mode = "apollo"` 保证仅在 Moonlight 串流连接中自动开麦，断开即闭麦）。
+4. 运行自检验证 64 位剪贴板、WinMM 音频与本地 IP 探测：
    ```powershell
    python C:\Tools\StreamSync\stream_sync.py --self-test
    ```
-4. 在两端分别运行 [scripts/05_install_streamsync_task.ps1](../scripts/05_install_streamsync_task.ps1) 注册为**交互式高权限计划任务**（开机登录自动以 `pythonw.exe` 无黑窗运行，同时解决 Session 0 无法访问剪贴板与 `wg.exe set` 需要管理员权限的矛盾）：
+5. 在两端分别运行 [scripts/05_install_streamsync_task.ps1](../scripts/05_install_streamsync_task.ps1) 注册为**交互式高权限计划任务**（开机登录自动以 `pythonw.exe` 无黑窗运行，同时解决 Session 0 无法访问剪贴板与 `wg.exe set` 需要管理员权限的矛盾）：
    ```powershell
    # 主机端
    .\scripts\05_install_streamsync_task.ps1 -Mode host -WorkDir "C:\Tools\StreamSync"
    # 客户端
    .\scripts\05_install_streamsync_task.ps1 -Mode client -WorkDir "C:\Tools\StreamSync"
    ```
-5. 查看两端 `C:\Tools\StreamSync\stream_sync.log`，确认客户端已连上 `10.126.126.1:51821` 并完成首次双向 `WireGuard hot-updated`，试一下文字和 `Win+Shift+S` 截图复制粘贴即可验证双向秒同步。
+6. 查看两端 `C:\Tools\StreamSync\stream_sync.log`，确认客户端已连上 `10.126.126.1:51821` 并完成首次双向 `WireGuard hot-updated`；串流连接后对着客户端麦克风说话，主机语音识别即可实时收到音频。
 
 ---
 
