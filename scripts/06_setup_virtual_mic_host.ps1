@@ -188,10 +188,27 @@ if (-not [CoreAudioHelper]::HasEndpointMatch(1, "CABLE Output")) {
     Start-Sleep -Seconds 3
 }
 
-[CoreAudioHelper]::SetDefaultByMatch(1, "CABLE Output") | Out-Null
+# Lower VB-CABLE internal latency from default 7168 (~149ms) to 2048 (~42ms) and refresh MEDIA device
+$vbReg = "HKLM:\SOFTWARE\VB-Audio\Cable"
+if (Test-Path $vbReg) {
+    Set-ItemProperty -Path $vbReg -Name "VBAudioCableWDM_Latency" -Type DWord -Value 2048
+    Get-PnpDevice -Class MEDIA -ErrorAction SilentlyContinue |
+        Where-Object { $_.FriendlyName -like '*VB-Audio Virtual Cable*' } |
+        ForEach-Object {
+            Disable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+            Enable-PnpDevice -InstanceId $_.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+        }
+    Start-Sleep -Seconds 2
+}
+
+for ($retry = 0; $retry -lt 5; $retry++) {
+    if ([CoreAudioHelper]::SetDefaultByMatch(1, "CABLE Output")) { break }
+    Start-Sleep -Seconds 1
+}
 
 $curRenderName = [CoreAudioHelper]::GetDefaultName(0)
-if ($curRenderName -match "CABLE" -or -not $curRenderName) {
+if ($curRenderName -match "CABLE|VB-Audio" -or -not $curRenderName) {
     if ($preRenderId -and $preRenderName -notmatch "CABLE") {
         [CoreAudioHelper]::SetDefaultById($preRenderId) | Out-Null
     } else {

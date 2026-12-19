@@ -17,5 +17,6 @@
   "mic_port": 51822,
   "mic_target_host": "10.126.127.1",
   "mic_gate_mode": "apollo",
+  "mic_vad_enabled": true,
   "log_path": "C:\\Tools\\StreamSync\\stream_sync.log"
 }

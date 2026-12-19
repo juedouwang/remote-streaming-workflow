@@ -1,9 +1,9 @@
 """
-StreamSync v3.0 - 3-in-1 Encrypted Virtual-LAN Daemon:
+StreamSync v3.1 - 3-in-1 Encrypted Virtual-LAN Daemon:
   1. Real-time bidirectional Windows Clipboard sync (Text + Lossless Images: CF_DIB & PNG).
   2. Out-of-band WireGuard Endpoint auto-heal (1s local IPv6/IPv4 watch + anti-IPv4-roaming drain).
-  3. Ultra-low-latency Virtual Microphone passthrough (Client default mic -> Host VB-CABLE via UDP
-     over 4-5ms WireGuard, privacy-gated to Apollo active streaming sessions).
+  3. Ultra-low-latency Virtual Microphone passthrough (16kHz Gemini-native PCM over 4-5ms WireGuard,
+     40ms bounded receiver, Adaptive Voice Gate VAD to avoid Wi-Fi contention, privacy-gated to Apollo).
 
 Zero third-party dependencies (pure Python stdlib + 64-bit safe Win32/WinMM ctypes).
 """
@@ -41,12 +41,12 @@ kernel32.WaitForSingleObject.restype = wintypes.DWORD
 kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
 kernel32.CloseHandle.restype = wintypes.BOOL
 
-MIC_SAMPLE_RATE = 24000
+MIC_SAMPLE_RATE = 16000
 MIC_CHANNELS = 1
 MIC_BITS = 16
 MIC_FRAME_MS = 20
-MIC_FRAME_BYTES = MIC_SAMPLE_RATE * (MIC_BITS // 8) * MIC_CHANNELS * MIC_FRAME_MS // 1000  # 960 B
-MIC_MAGIC = b"SMIC"
+MIC_FRAME_BYTES = MIC_SAMPLE_RATE * (MIC_BITS // 8) * MIC_CHANNELS * MIC_FRAME_MS // 1000  # 640 B
+MIC_MAGIC = b"SM16"
 WAVE_MAPPER = 0xFFFFFFFF
 CALLBACK_EVENT = 0x00050000
 WHDR_DONE = 0x00000001
@@ -220,8 +220,56 @@ def check_apollo_stream_active(log_path: str) -> bool:
         return True
 
 
+class AdaptiveVoiceGate:
+    """Adaptive noise gate (VAD) with 60ms pre-roll & 440ms hangover to cut silence uplink to 0."""
+
+    def __init__(self, frame_bytes: int = MIC_FRAME_BYTES, pre_roll_frames: int = 3, hangover_frames: int = 22):
+        self.frame_bytes = frame_bytes
+        self.hangover_frames = hangover_frames
+        self.noise_floor: float = 300.0
+        self.active: bool = False
+        self.hangover: int = 0
+        self.pre_roll: collections.deque[bytes] = collections.deque(maxlen=pre_roll_frames)
+        self.zero_frame: bytes = b"\x00" * frame_bytes
+
+    def process(self, pcm: bytes) -> list[bytes]:
+        rms = pcm16_rms(pcm)
+        if rms > 0 and (not self.active or rms < self.noise_floor * 1.6):
+            nf = 0.96 * self.noise_floor + 0.04 * rms
+            self.noise_floor = max(80.0, min(1200.0, nf))
+
+        open_th = max(self.noise_floor * 2.0, self.noise_floor + 280.0)
+        hold_th = max(self.noise_floor * 1.5, self.noise_floor + 160.0)
+
+        if not self.active:
+            if rms >= open_th:
+                self.active = True
+                self.hangover = self.hangover_frames
+                out = list(self.pre_roll)
+                out.append(pcm)
+                self.pre_roll.clear()
+                return out
+            self.pre_roll.append(pcm)
+            return []
+
+        if rms >= hold_th:
+            self.hangover = self.hangover_frames
+            return [pcm]
+
+        if self.hangover > 0:
+            self.hangover -= 1
+            if self.hangover == 0:
+                self.active = False
+                self.pre_roll.clear()
+                return [self.zero_frame, self.zero_frame]
+            return [pcm]
+
+        self.active = False
+        return []
+
+
 class MicReceiver:
-    """Host-side UDP mic receiver -> VB-CABLE Input (zero-dependency WinMM)."""
+    """Host-side UDP mic receiver -> VB-CABLE Input (zero-dependency WinMM, bounded 40ms)."""
 
     def __init__(self, cfg: dict, stop_event: threading.Event):
         self.cfg = cfg
@@ -230,7 +278,7 @@ class MicReceiver:
         self.token_bytes = cfg["auth_token"].encode("utf-8")
         self.allowed_prefixes = tuple(cfg.get("allowed_prefixes", ["10.126.126.", "10.126.127.", "127.0.0."]))
         self.output_match = cfg.get("mic_output_device", "cable input")
-        self.queue: collections.deque[bytes] = collections.deque(maxlen=6)
+        self.queue: collections.deque[bytes] = collections.deque(maxlen=3)
         self.cond = threading.Condition()
         self.last_rx_ts: float = 0.0
         self.rx_packets: int = 0
@@ -302,11 +350,13 @@ class MicReceiver:
                 time.sleep(3.0)
                 continue
 
-            logging.info("MicReceiver bound to waveOut[%d]: %s", dev_id, dev_name)
-            n_bufs = 6
+            logging.info("MicReceiver bound to waveOut[%d]: %s (16kHz max 40ms hw)", dev_id, dev_name)
+            n_bufs = 4
+            max_in_flight = 2
             bufs = [(ctypes.c_char * MIC_FRAME_BYTES)() for _ in range(n_bufs)]
             hdrs = [WAVEHDR() for _ in range(n_bufs)]
             in_flight = [False] * n_bufs
+            out_cursor = 0
             for i in range(n_bufs):
                 hdrs[i].lpData = ctypes.addressof(bufs[i])
                 hdrs[i].dwBufferLength = MIC_FRAME_BYTES
@@ -322,7 +372,7 @@ class MicReceiver:
                     frame = None
                     with self.cond:
                         if not primed:
-                            if len(self.queue) >= 2:
+                            if len(self.queue) >= 1:
                                 primed = True
                                 frame = self.queue.popleft()
                             else:
@@ -333,23 +383,27 @@ class MicReceiver:
                                 frame = self.queue.popleft()
                             else:
                                 self.cond.wait(timeout=0.15)
-                                if not self.queue and (time.monotonic() - self.last_rx_ts > 0.25):
+                                if not self.queue and (time.monotonic() - self.last_rx_ts > 0.15):
                                     primed = False
                                 continue
 
                     slot = None
-                    while slot is None and not self.stop_event.is_set():
+                    while not self.stop_event.is_set():
                         for i in range(n_bufs):
                             if in_flight[i] and (hdrs[i].dwFlags & WHDR_DONE):
                                 in_flight[i] = False
-                            if not in_flight[i]:
-                                slot = i
-                                break
-                        if slot is None:
-                            if h_event:
-                                kernel32.WaitForSingleObject(h_event, 25)
-                            else:
-                                time.sleep(0.01)
+                        if sum(in_flight) < max_in_flight:
+                            for off in range(n_bufs):
+                                idx = (out_cursor + off) % n_bufs
+                                if not in_flight[idx]:
+                                    slot = idx
+                                    break
+                        if slot is not None:
+                            break
+                        if h_event:
+                            kernel32.WaitForSingleObject(h_event, 20)
+                        else:
+                            time.sleep(0.01)
                     if slot is None:
                         break
 
@@ -360,6 +414,7 @@ class MicReceiver:
                         logging.warning("waveOutWrite failed rc=%d; reopening device", wrc)
                         break
                     in_flight[slot] = True
+                    out_cursor = (slot + 1) % n_bufs
             finally:
                 try:
                     winmm.waveOutReset(h_out)
@@ -413,8 +468,10 @@ class MicSender:
                 time.sleep(3.0)
                 continue
 
-            logging.info("MicSender OPEN -> streaming '%s' to %s:%d (24kHz mono)", dev_name, self.target_host, self.port)
-            n_bufs = 4
+            vad_enabled = bool(self.cfg.get("mic_vad_enabled", True))
+            vad = AdaptiveVoiceGate() if vad_enabled else None
+            logging.info("MicSender OPEN -> streaming '%s' to %s:%d (16kHz mono, vad=%s)", dev_name, self.target_host, self.port, vad_enabled)
+            n_bufs = 3
             bufs = [(ctypes.c_char * MIC_FRAME_BYTES)() for _ in range(n_bufs)]
             hdrs = [WAVEHDR() for _ in range(n_bufs)]
             for i in range(n_bufs):
@@ -423,6 +480,7 @@ class MicSender:
                 winmm.waveInPrepareHeader(h_in, ctypes.byref(hdrs[i]), ctypes.sizeof(WAVEHDR))
                 winmm.waveInAddBuffer(h_in, ctypes.byref(hdrs[i]), ctypes.sizeof(WAVEHDR))
 
+            cursor = 0
             winmm.waveInStart(h_in)
             last_done_ts = time.monotonic()
             try:
@@ -432,21 +490,23 @@ class MicSender:
                     else:
                         time.sleep(0.01)
                     got_any = False
-                    for i in range(n_bufs):
-                        if hdrs[i].dwFlags & WHDR_DONE:
-                            got_any = True
-                            nbytes = hdrs[i].dwBytesRecorded
-                            if nbytes == MIC_FRAME_BYTES:
-                                pcm = ctypes.string_at(hdrs[i].lpData, MIC_FRAME_BYTES)
+                    while hdrs[cursor].dwFlags & WHDR_DONE:
+                        got_any = True
+                        nbytes = hdrs[cursor].dwBytesRecorded
+                        if nbytes == MIC_FRAME_BYTES:
+                            pcm = ctypes.string_at(hdrs[cursor].lpData, MIC_FRAME_BYTES)
+                            frames_to_send = vad.process(pcm) if vad is not None else [pcm]
+                            for frame_pcm in frames_to_send:
                                 self.seq = (self.seq + 1) & 0xFFFFFFFF
-                                pkt = build_mic_packet(self.token_bytes, self.seq, pcm)
+                                pkt = build_mic_packet(self.token_bytes, self.seq, frame_pcm)
                                 try:
                                     sock.sendto(pkt, (self.target_host, self.port))
                                 except Exception:
                                     pass
-                            hdrs[i].dwFlags &= ~WHDR_DONE
-                            if self.gate_event.is_set() and not self.stop_event.is_set():
-                                winmm.waveInAddBuffer(h_in, ctypes.byref(hdrs[i]), ctypes.sizeof(WAVEHDR))
+                        hdrs[cursor].dwFlags &= ~WHDR_DONE
+                        if self.gate_event.is_set() and not self.stop_event.is_set():
+                            winmm.waveInAddBuffer(h_in, ctypes.byref(hdrs[cursor]), ctypes.sizeof(WAVEHDR))
+                        cursor = (cursor + 1) % n_bufs
                     if got_any:
                         last_done_ts = time.monotonic()
                     elif time.monotonic() - last_done_ts > 2.0:
@@ -1278,18 +1338,25 @@ def run_self_test():
     out2 = unpack_clipboard(meta2, pay2)
     assert out2["dib"] == dib_bytes, "Image DIB round-trip failed"
 
-    # 3. Verify mic UDP packet auth round-trip + list WinMM devices
+    # 3. Verify mic UDP SM16 packet auth round-trip + AdaptiveVoiceGate VAD + WinMM devices
     pcm_test = struct.pack(f"<{MIC_FRAME_BYTES // 2}h", *([1000] * (MIC_FRAME_BYTES // 2)))
     pkt = build_mic_packet(b"test_tok", 42, pcm_test)
     seq_out, pcm_out = parse_mic_packet(pkt, b"test_tok")
     assert seq_out == 42 and pcm_out == pcm_test, "Mic UDP packet round-trip failed"
     assert parse_mic_packet(pkt, b"wrong_tok") == (None, None), "Mic auth rejection failed"
+    vg = AdaptiveVoiceGate()
+    pcm_noise = struct.pack(f"<{MIC_FRAME_BYTES // 2}h", *([360] * (MIC_FRAME_BYTES // 2)))
+    pcm_speech = struct.pack(f"<{MIC_FRAME_BYTES // 2}h", *([3000] * (MIC_FRAME_BYTES // 2)))
+    for _ in range(5):
+        assert vg.process(pcm_noise) == [], "VAD should gate ambient noise"
+    voiced = vg.process(pcm_speech)
+    assert len(voiced) == 4 and voiced[-1] == pcm_speech, f"Expected 3 pre-roll + speech, got {len(voiced)}"
     outs, ins = list_wave_devices()
 
     # 4. Check current outbound IPv6 & IPv4 local probes
     v6 = get_outbound_global_ipv6()
     v4 = get_outbound_local_ipv4()
-    print(f"SELF-TEST OK (v3.0)! CF_PNG={CF_PNG} | Outbound IPv6={v6} | Local IPv4={v4} | waveOut={len(outs)} | waveIn={len(ins)}")
+    print(f"SELF-TEST OK (v3.1)! CF_PNG={CF_PNG} | Outbound IPv6={v6} | Local IPv4={v4} | waveOut={len(outs)} | waveIn={len(ins)}")
 
 
 def main():
