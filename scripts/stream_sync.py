@@ -1,5 +1,5 @@
 """
-StreamSync v3.1 - 3-in-1 Encrypted Virtual-LAN Daemon:
+StreamSync v3.2 - 3-in-1 Encrypted Virtual-LAN Daemon:
   1. Real-time bidirectional Windows Clipboard sync (Text + Lossless Images: CF_DIB & PNG).
   2. Out-of-band WireGuard Endpoint auto-heal (1s local IPv6/IPv4 watch + anti-IPv4-roaming drain).
   3. Ultra-low-latency Virtual Microphone passthrough (16kHz Gemini-native PCM over 4-5ms WireGuard,
@@ -794,6 +794,22 @@ def ping_ok(ip: str, count: int = 2, timeout_ms: int = 500) -> bool:
         return False
 
 
+def tcp_reachable(host: str, port: int, timeout: float = 0.8) -> bool:
+    """Return True if host:port accepts a TCP connection within timeout seconds."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout)
+        s.connect((host, port))
+        return True
+    except Exception:
+        return False
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+
 def control_wg_service(iface: str, action: str) -> bool:
     try:
         res = subprocess.run(
@@ -806,6 +822,36 @@ def control_wg_service(iface: str, action: str) -> bool:
         return res.returncode == 0
     except Exception:
         return False
+
+
+def persist_wg_conf_endpoint(conf_path: str | None, new_ip: str, wg_port: int) -> bool:
+    """Persist peer Endpoint into WireGuard .conf before starting/after updating the tunnel."""
+    try:
+        addr = ipaddress.ip_address(new_ip)
+        if not addr.is_global:
+            return False
+    except Exception:
+        return False
+
+    endpoint = f"[{addr}]:{wg_port}" if addr.version == 6 else f"{addr}:{wg_port}"
+    if not conf_path or not os.path.exists(conf_path):
+        return False
+    try:
+        txt = open(conf_path, "r", encoding="utf-8").read()
+        new_txt, count = re.subn(
+            r"(?m)^Endpoint\s*=\s*.*$",
+            f"Endpoint = {endpoint}",
+            txt,
+            count=1,
+        )
+        if count == 1 and new_txt != txt:
+            with open(conf_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(new_txt)
+            logging.info("Persisted updated Endpoint to %s", conf_path)
+            return True
+    except Exception as e:
+        logging.warning("Failed persisting %s: %s", conf_path, e)
+    return False
 
 
 def hot_update_wireguard_endpoint(
@@ -851,21 +897,7 @@ def hot_update_wireguard_endpoint(
         except Exception:
             pass
 
-    if conf_path and os.path.exists(conf_path):
-        try:
-            txt = open(conf_path, "r", encoding="utf-8").read()
-            new_txt, count = re.subn(
-                r"(?m)^Endpoint\s*=\s*.*$",
-                f"Endpoint = {endpoint}",
-                txt,
-                count=1,
-            )
-            if count == 1 and new_txt != txt:
-                with open(conf_path, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(new_txt)
-                logging.info("Persisted updated Endpoint to %s", conf_path)
-        except Exception as e:
-            logging.warning("Failed persisting %s: %s", conf_path, e)
+    persist_wg_conf_endpoint(conf_path, new_ip, wg_port)
     return True
 
 
@@ -892,6 +924,9 @@ class SyncSession:
         self.last_drain_ts: float = 0.0
         self.v6_blocked_ip: str = ""
         self.draining_v6: bool = False
+        self.host_delayed_v6: bool = False
+        self.v6_inband_attempts: dict[str, int] = {}
+        self.last_126_wait_log_ts: float = 0.0
         self.mic_enabled: bool = bool(cfg.get("mic_enabled", False))
         self.mic_gate_mode: str = cfg.get("mic_gate_mode", "apollo")
         self.mic_active: bool = (self.mic_gate_mode == "always")
@@ -971,23 +1006,48 @@ class SyncSession:
                 elif mtype == "v6_sync":
                     peer_v6 = meta.get("ipv6", "")
                     force = bool(meta.get("force", False))
-                    if peer_v6 and (force or peer_v6 != self.last_peer_ep):
-                        ok = hot_update_wireguard_endpoint(
-                            self.cfg["wg_exe"],
-                            self.cfg["wg_interface"],
-                            self.cfg["peer_wg_pubkey"],
-                            peer_v6,
-                            int(self.cfg.get("wg_port", 51820)),
-                            self.cfg.get("wg_conf_path"),
-                        )
-                        if ok:
-                            self.last_peer_ep = peer_v6
-                    # Reply with our own current IPv6 so client can also self-heal if host IPv6 ever changes
+                    delay_ms = max(0, min(2000, int(meta.get("delay_ms", 0) or 0)))
+                    # Compute our own current IPv6 before possibly scheduling delayed peer update
                     my_v6 = get_outbound_global_ipv6(peer_v6 or "2400:3200::1")
-                    if my_v6:
-                        self.send_safe({"type": "v6_ack", "ipv6": my_v6, "force": force, "mic_active": self.mic_active})
+                    if delay_ms > 0 and peer_v6:
+                        if my_v6:
+                            self.send_safe({"type": "v6_ack", "ipv6": my_v6, "force": force, "delayed": True, "mic_active": self.mic_active})
+                        else:
+                            self.send_safe({"type": "pong", "delayed": True, "mic_active": self.mic_active})
+
+                        def _delayed_apply(pv6: str = peer_v6):
+                            if self.stop_event.is_set():
+                                return
+                            ok = hot_update_wireguard_endpoint(
+                                self.cfg["wg_exe"],
+                                self.cfg["wg_interface"],
+                                self.cfg["peer_wg_pubkey"],
+                                pv6,
+                                int(self.cfg.get("wg_port", 51820)),
+                                self.cfg.get("wg_conf_path"),
+                            )
+                            if ok:
+                                self.last_peer_ep = pv6
+
+                        t = threading.Timer(delay_ms / 1000.0, _delayed_apply)
+                        t.daemon = True
+                        t.start()
                     else:
-                        self.send_safe({"type": "pong", "mic_active": self.mic_active})
+                        if peer_v6 and (force or peer_v6 != self.last_peer_ep):
+                            ok = hot_update_wireguard_endpoint(
+                                self.cfg["wg_exe"],
+                                self.cfg["wg_interface"],
+                                self.cfg["peer_wg_pubkey"],
+                                peer_v6,
+                                int(self.cfg.get("wg_port", 51820)),
+                                self.cfg.get("wg_conf_path"),
+                            )
+                            if ok:
+                                self.last_peer_ep = peer_v6
+                        if my_v6:
+                            self.send_safe({"type": "v6_ack", "ipv6": my_v6, "force": force, "mic_active": self.mic_active})
+                        else:
+                            self.send_safe({"type": "pong", "mic_active": self.mic_active})
                 elif mtype == "v6_ack":
                     if "mic_active" in meta:
                         self._apply_mic_gate(bool(meta["mic_active"]))
@@ -1093,7 +1153,7 @@ class SyncSession:
                     logging.warning("Rejected bad auth from %s:%d", rip, rport)
                     conn.close()
                     continue
-                send_frame(conn, {"type": "auth_ok", "mic_active": self.mic_active})
+                send_frame(conn, {"type": "auth_ok", "mic_active": self.mic_active, "delayed_v6": True})
                 conn.settimeout(15.0)
                 logging.info("Authenticated client %s:%d", rip, rport)
                 self.set_socket(conn)
@@ -1110,12 +1170,57 @@ class SyncSession:
         wg_port = int(self.cfg.get("wg_port", 51820))
         conf_path = self.cfg.get("wg_conf_path")
         v4_fallback = self.cfg.get("host_ipv4_fallback", "")
+        port = int(self.cfg.get("port", 51821))
 
-        # Must hold out-of-band control connection (10.126.126.1) before stopping wg_v6
+        # Must hold out-of-band control connection (10.126.126.1) before stopping wg_v6,
+        # unless 10.126.126.1 is unreachable in which case try one coordinated delayed in-band drain.
         if self.active_host != "10.126.126.1":
             if self.active_host == "10.126.127.1":
-                logging.info("Control channel on 10.126.127.1 while stuck on IPv4 (%s); switching control to 10.126.126.1 first", rt_ep)
-                self.set_socket(None)
+                if tcp_reachable("10.126.126.1", port, timeout=0.8):
+                    logging.info("Control channel on 10.126.127.1 while stuck on IPv4 (%s); switching control to 10.126.126.1 first", rt_ep)
+                    self.set_socket(None)
+                elif self.host_delayed_v6 and self.v6_inband_attempts.get(v6, 0) < 1:
+                    t0 = time.monotonic()
+                    if self.send_safe({"type": "v6_sync", "ipv6": v6, "force": True, "delay_ms": 800}):
+                        self.v6_inband_attempts[v6] = 1
+                        self.last_drain_ts = t0
+                        logging.info(
+                            "10.126.126.1 unreachable while %s stuck on IPv4 (%s); running coordinated in-band IPv6 drain (delay_ms=800)",
+                            iface, rt_ep,
+                        )
+                        self.draining_v6 = True
+                        try:
+                            time.sleep(0.2)
+                            control_wg_service(iface, "stop")
+                            persist_wg_conf_endpoint(conf_path, self.last_host_v6, wg_port)
+                            rem = 1.25 - (time.monotonic() - t0)
+                            if rem > 0:
+                                time.sleep(rem)
+                            control_wg_service(iface, "start")
+                            time.sleep(0.5)
+                            if hot_update_wireguard_endpoint(wg_exe, iface, pubkey, self.last_host_v6, wg_port, conf_path):
+                                self.last_peer_ep = self.last_host_v6
+                            time.sleep(0.5)
+                        finally:
+                            self.draining_v6 = False
+
+                        ok_ping = ping_ok("10.126.127.1", count=3, timeout_ms=600)
+                        new_ep = get_runtime_wg_endpoint(wg_exe, iface, pubkey)
+                        if ok_ping and not is_ipv4_endpoint(new_ep):
+                            logging.info("Clean in-band IPv6 drain-upgrade verified! %s locked on %s", iface, new_ep)
+                            self.v6_drain_attempts.pop(v6, None)
+                            self.v6_inband_attempts.pop(v6, None)
+                            self.v6_blocked_ip = ""
+                        elif v4_fallback:
+                            logging.warning("In-band IPv6 drain did not pass ping (ep=%s); restoring IPv4 fallback %s (waiting for 10.126.126.1)", new_ep, v4_fallback)
+                            if hot_update_wireguard_endpoint(wg_exe, iface, pubkey, v4_fallback, wg_port, conf_path):
+                                self.last_peer_ep = v4_fallback
+                else:
+                    now = time.monotonic()
+                    if now - self.last_126_wait_log_ts >= 30.0:
+                        logging.info("Waiting for out-of-band 10.126.126.1:%d while staying cleanly on 10.126.127.1 (rt_ep=%s)", port, rt_ep)
+                        self.last_126_wait_log_ts = now
+                    self.send_safe({"type": "ping"})
             return
 
         attempt = self.v6_drain_attempts.get(v6, 0) + 1
@@ -1129,22 +1234,26 @@ class SyncSession:
         self.draining_v6 = True
         try:
             control_wg_service(iface, "stop")
+            # Persist target IPv6 Endpoint BEFORE starting wg service so it never boots blasting stale IPv4 packets
+            persist_wg_conf_endpoint(conf_path, self.last_host_v6, wg_port)
             time.sleep(0.35)
             # Tell host to switch to our IPv6 while IPv4 pipe is 100% silent
             self.send_safe({"type": "v6_sync", "ipv6": v6, "force": True})
             time.sleep(0.6)
             control_wg_service(iface, "start")
-            time.sleep(0.4)
+            time.sleep(0.5)
             if hot_update_wireguard_endpoint(wg_exe, iface, pubkey, self.last_host_v6, wg_port, conf_path):
                 self.last_peer_ep = self.last_host_v6
-            time.sleep(0.4)
+            time.sleep(0.5)
         finally:
             self.draining_v6 = False
 
+        ok_ping = ping_ok("10.126.127.1", count=3, timeout_ms=600)
         new_ep = get_runtime_wg_endpoint(wg_exe, iface, pubkey)
-        if ping_ok("10.126.127.1", count=2, timeout_ms=500) and not is_ipv4_endpoint(new_ep):
+        if ok_ping and not is_ipv4_endpoint(new_ep):
             logging.info("Clean IPv6 drain-upgrade verified! %s locked on %s", iface, new_ep)
             self.v6_drain_attempts.pop(v6, None)
+            self.v6_inband_attempts.pop(v6, None)
             self.v6_blocked_ip = ""
         elif v4_fallback:
             if attempt >= 2:
@@ -1183,6 +1292,7 @@ class SyncSession:
 
                 if not stuck_on_v4:
                     self.v6_drain_attempts.pop(v6, None)
+                    self.v6_inband_attempts.pop(v6, None)
 
                 if v6 == self.v6_blocked_ip:
                     self.send_safe({"type": "ping"})
@@ -1294,6 +1404,7 @@ class SyncSession:
                     s.settimeout(10.0)
                     logging.info("Connected to StreamSync host %s:%d", host, port)
                     self.active_host = host
+                    self.host_delayed_v6 = bool(reply.get("delayed_v6", False))
                     self.last_disconnect_ts = 0.0
                     self.set_socket(s)
                     if "mic_active" in reply:
@@ -1356,7 +1467,7 @@ def run_self_test():
     # 4. Check current outbound IPv6 & IPv4 local probes
     v6 = get_outbound_global_ipv6()
     v4 = get_outbound_local_ipv4()
-    print(f"SELF-TEST OK (v3.1)! CF_PNG={CF_PNG} | Outbound IPv6={v6} | Local IPv4={v4} | waveOut={len(outs)} | waveIn={len(ins)}")
+    print(f"SELF-TEST OK (v3.2)! CF_PNG={CF_PNG} | Outbound IPv6={v6} | Local IPv4={v4} | waveOut={len(outs)} | waveIn={len(ins)}")
 
 
 def main():

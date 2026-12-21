@@ -1,6 +1,6 @@
 # Free 4K/2.5K 120Hz Remote Streaming Guide
 
-> **零基础科普 + 完整可复用工作流**：不买云服务器、不充商业远控会员、不消耗梯子/VPN 流量，基于开源组合 **Apollo + Moonlight + WireGuard (IPv6) + EasyTier (IPv4) + StreamSync v3.1** 搭建「同城 4–5 ms 往返（单程 2 ms）+ 2.5K/4K 120–240Hz + 双向图文剪贴板 + 低延迟 VAD 虚拟麦克风 + 1 秒防回弹自愈」跨网远程串流系统。
+> **零基础科普 + 完整可复用工作流**：不买云服务器、不充商业远控会员、不消耗梯子/VPN 流量，基于开源组合 **Apollo + Moonlight + WireGuard (IPv6) + EasyTier (IPv4) + StreamSync v3.2** 搭建「同城 4–5 ms 往返（单程 2 ms）+ 2.5K/4K 120–240Hz + 双向图文剪贴板 + 低延迟 VAD 虚拟麦克风 + 1 秒防回弹自愈」跨网远程串流系统。
 
 ---
 
@@ -17,8 +17,8 @@
 | **网络丢包率** | 视负载而定 | 0.00% | **0.00%** |
 | **额外服务器费用** | 高清高刷需会员 | **¥0** | **¥0** |
 | **VPN / 梯子流量消耗** | — | **0 字节** | **0 字节** |
-| **双向文字 + 无损截图剪贴板** | 内置 | **StreamSync v3.1（0 依赖毫秒同步）** | **StreamSync v3.1（控制面独立承载）** |
-| **远程语音输入（虚拟麦克风）** | 内置 | — | **StreamSync v3.1 + VB-CABLE（16kHz VAD 静音门控）** |
+| **双向文字 + 无损截图剪贴板** | 内置 | **StreamSync v3.2（0 依赖毫秒同步）** | **StreamSync v3.2（控制面独立承载）** |
+| **远程语音输入（虚拟麦克风）** | 内置 | — | **StreamSync v3.2 + VB-CABLE（16kHz VAD 静音门控）** |
 | **IPv6 变址 / 换网漫游** | 开箱即用 | **带外控制面常驻，换网全自动接管** | **1 秒本地监听自动热更新 + 纯 IPv4 自动降级/回切** |
 
 ---
@@ -80,7 +80,7 @@ flowchart TD
 | [docs/02-deployment-workflow.md](docs/02-deployment-workflow.md) | **六阶段实战部署工作流**：从体检、部署、防漂移锁 127、StreamSync 双向图文剪贴板部署到 6 项定量验收的完整 SOP |
 | [docs/03-troubleshooting.md](docs/03-troubleshooting.md) | **踩坑与果冻效应排障手册**：收录 15 个真实踩坑案例（果冻拍频、mDNS 漂移、IPv6 24h 断联、Session 0 剪贴板隔离、在途包漫游回弹等） |
 | [configs/](configs/) | **脱敏配置模板**：WireGuard、EasyTier、StreamSync (`host`/`client`)、Clash Verge (`Merge.yaml` / `Script.js`) |
-| [scripts/](scripts/) | **运维与守护脚本**：环境体检、IPv6 打洞测速、`stream_sync.py` (v3.1)、防漂移锁 127 脚本、虚拟麦克风配置脚本与健康验收脚本 |
+| [scripts/](scripts/) | **运维与守护脚本**：环境体检、IPv6 打洞测速、`stream_sync.py` (v3.2)、防漂移锁 127 脚本、虚拟麦克风配置脚本与健康验收脚本 |
 
 ---
 
